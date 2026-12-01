@@ -1,46 +1,36 @@
 #!name=建行生活 风控上报屏蔽
-#!desc=切断 everisk 风控自检结果的两条上报通道：dvfp.ftss.ccb.com 威胁等级直连阻断 + touch.ccb.com/po 埋点里的 app_risk_result 条目裁剪。不越狱、不建额外隧道，纯 Loon 层处理。
+#!desc=切断 everisk 风控自检结果的三条出口：dvfp 威胁等级伪成功、touch.ccb.com/po 埋点里 app_risk_result / 风险弹窗条目裁剪、IP 与 carrier 环境伪装修补。不越狱，纯 Loon 层。
 #!author=minis
 #!system=ios
 #!loon_version=3.0.0
-#!icon=https://raw.githubusercontent.com/geekdada/surge-list/master/icons/ccb.png
 
 # ============================================================================
 # 逻辑说明
 # ----------------------------------------------------------------------------
-# 建行生活命中 004「环境异常」的唯一服务端数据源是 everisk SDK 的本地自检结果，
-# 它有两条出口：
-#   ①  dvfp.ftss.ccb.com        —— 独立的风控指纹/威胁等级上报（PushAppThreatLevelInfo_N_sm4）
-#   ②  touch.ccb.com/po         —— 埋点批量上报里的 event_id=app_risk_result 条目
-#                                  （含 root / vpnProxy / httpProxy / frida / riskFrame 明细）
+# 建行判「环境异常」用的 everisk SDK 自检结果，有三条出口：
+#   ①  dvfp.ftss.ccb.com          PushAppThreatLevelInfo_N_sm4（威胁等级直连上报）
+#   ②  touch.ccb.com/po           event_id=app_risk_result（含 vpnProxy / frida 明细）
+#   ③  touch.ccb.com/po           风险检测弹窗埋点（App 自己上报"我拦过你了"）
+# 再加两条环境特征会随埋点一起上去：
+#   IP 被报成 fe80:: 本地链路地址、carrier 报成「未知」—— NE 隧道接管网络栈的典型产物。
 #
-# 本模块：① 直接 REJECT 整域；② 解出 d= 的 gzip+base64，删掉 app_risk_result 再发。
-# 服务端拿不到这两条，就无法据此判定环境异常。
+# 本模块：① 伪 000000；②③ 解 gzip+base64 后精确剔除整条；环境特征原地改写成常见真值。
 #
-# ★ 注意：Loon 自身是 NE 隧道模式，本机 utun 一定存在，SDK 的 vpnProxy 可能仍算 1。
-#        本方案不纠正「本地判定」，只保证「判定结果传不出去」——这是唯一不越狱的杠杆。
+# ★ Loon 自身是 NE 隧道，本机 utun 一定存在 —— 本方案不纠正本地判定，
+#   只保证「判定结果传不出去」。这是不越狱前提下唯一有效的杠杆。
 # ============================================================================
 
-[Rule]
-# ① 风控指纹 / 威胁等级上报，整域阻断
-DOMAIN-SUFFIX,ftss.ccb.com,REJECT
-DOMAIN-SUFFIX,dvfp.ccb.com,REJECT
-
-# 若 touch.ccb.com 存在证书 pinning（Loon 日志报 TLS 错误、脚本日志一条不出），
-# 改用下面这条把整个埋点域掐掉——代价是所有埋点全丢，但风控值一定传不出去：
-# DOMAIN,touch.ccb.com,REJECT
-
-# 若抓包发现还有其它风控上报域，按同样格式补在这里（用 decode_risk.py 找）
-# DOMAIN-SUFFIX,xxxx.ccb.com,REJECT
-
 [Script]
-# ② 埋点里剔除 app_risk_result 条目
-http-request ^https://touch\.ccb\.com/po script-path=ccb_po_scrub.js, requires-body=true, timeout=20, tag=建行埋点风控裁剪
+# ① 威胁等级上报 → 伪 000000（只拦 PushAppThreatLevelInfo_*，GetAppConf 放行）
+http-request ^https://dvfp\.ftss\.ccb\.com/ script-path=https://gh-proxy.com/https://raw.githubusercontent.com/kwypn/ccb-risk-shield/main/loon/ccb_ftss_fake.js, requires-body=true, timeout=10, tag=建行风控等级伪成功
 
-# 备选（仅在 ① 的 REJECT 导致 app 提示网络异常时才启用）：
-# 注释掉上面 [Rule] 里的两条 REJECT，改用 MITM 伪造 200 让 SDK 认为上报成功
-# http-request ^https://dvfp\.ftss\.ccb\.com/ script-path=ccb_ftss_fake.js, requires-body=true, timeout=10, tag=建行dvfp伪成功
-# http-request ^https://ftss\.ccb\.com/ script-path=ccb_ftss_fake.js, requires-body=true, timeout=10, tag=建行ftss伪成功
+# ② 埋点裁剪：删 app_risk_result / 风险弹窗类条目 + 修补 IP、carrier
+http-request ^https://touch\.ccb\.com/po script-path=https://gh-proxy.com/https://raw.githubusercontent.com/kwypn/ccb-risk-shield/main/loon/ccb_po_scrub.js, requires-body=true, timeout=20, tag=建行埋点风控裁剪
+
+[Rule]
+# 兜底（脚本全部失效时手动打开这两行，会牺牲 po 的全部埋点但一定能挡住）
+# DOMAIN-SUFFIX,ftss.ccb.com,REJECT
+# DOMAIN-SUFFIX,dvfp.ccb.com,REJECT
 
 [MITM]
-hostname = %APPEND% touch.ccb.com, dvfp.ftss.ccb.com, ftss.ccb.com
+hostname = %APPEND% touch.ccb.com, dvfp.ftss.ccb.com, ftss.ccb.com, mbs.ccb.com, loc.map.baidu.com, api.map.baidu.com
