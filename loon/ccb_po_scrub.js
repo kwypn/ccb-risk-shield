@@ -1,37 +1,52 @@
 /* ============================================================================
- * ccb_po_scrub.js  —— 建行生活 埋点风控裁剪（Loon / Surge 通用脚本）
+ * ccb_po_scrub.js —— 建行埋点（touch.ccb.com/po）风控上报裁剪
  * ----------------------------------------------------------------------------
- * 作用对象:  https://touch.ccb.com/po   (POST，埋点批量上报)
- * 目标:      从 d= 参数里剔除 event_id == "app_risk_result" 的条目
- *            —— 这条埋点携带 everisk SDK 的本地自检结果
- *               (root / vpnProxy / httpProxy / frida / riskFrame ...)，
- *               是 004「环境异常」的唯一服务端数据源。
+ * 请求体：  d = URLEncode x1~x3 ( base64( gzip( JSON ) ) )
+ * 实际结构：{"dt":"evt","data":[{pr:{...}}, ...]}，pr 里是全部上报字段
+ *           （event_id / PAGE_TITLE / EVENT_NAME / ELEMENT_CONTENT / IP / carrier ...）
  *
- * 数据格式:  d = URLEncode x1~x3 ( base64( gzip( JSON ) ) )
+ * 三件事：
+ *   ① 删条目  event_id 命中黑名单，或 PAGE_TITLE/EVENT_NAME/ELEMENT_CONTENT 含风险弹窗关键词
+ *              —— 风险弹窗埋点等于 App 在向服务端自报"我拦过你了"
+ *   ② 修环境  IP 是 fe80::/fc../fd.. 本地链路或 ULA 地址 → 改成 192.168.x.x
+ *              carrier=未知 且 network_type=WIFI → 改成中国移动
+ *              WIFI 下 wifi 字段为空 → 补一个 SSID
+ *   ③ 原样回写 保持「两层 URL 编码」，否则服务端 base64 解错（gzip invalid block）
  *
- * 处理策略:
- *   1) 能解开 gzip  -> 精确删除 app_risk_result 条目，重新压缩回填，请求照常发出
- *   2) 解不开       -> 按 CFG.fallback 处理：
- *        'drop'  伪造 200 空响应，整条丢弃（默认，埋点全丢但服务端拿不到风险值）
- *        'pass'  原样放行（只记日志，用于先观察再下手）
- *
- * Loon 安装: 由 CCBRiskShield.plugin 引用，无需单独配置
+ * 运行时：Loon http-request 脚本（requires-body = true）  引擎：JavaScriptCore
  * ==========================================================================*/
 
 const CFG = {
-    dropEventIds: ['app_risk_result'],
-    fallback: 'drop',      // 'drop' | 'pass'
-    fakeSuccess: true,     // 丢弃时伪造 200，避免 SDK 判定上报失败后重试放大
-    verbose: true,         // Loon 日志里打印处理结果
-    notify: false          // 每次处理都弹通知（调试用，平时关）
+    dropEventIds: [
+        'app_risk_result',
+        'app_risk_scene',
+        'app_security_check',
+        'risk_detect',
+        'env_check_result'
+    ],
+    /* ★ 宁多勿漏：「风险」两个字就够做触发词。
+       /po 是纯埋点通道，少几条不影响业务；漏一条就等于把「我弹过你」发给服务端。 */
+    dropKeywords: ['风险', '环境异常', 'S004', 'vpnProxy', '检测弹窗', '安全提示'],
+    fakeIp: '192.168.1.108',
+    fakeCarrier: '中国移动',
+    fakeSsid: 'CMCC-Home',
+    maxLayers: 6,
+    maxLen: 3 * 1024 * 1024,
+    fallback: 'drop',        // $utils.ungzip 缺失时：'drop' 整条丢弃 / 'pass' 原样放行
+    verbose: true
 };
-
-/* ----------------------------- 工具函数 ---------------------------------- */
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
+/* ------------------------------------------------------------------ 工具 */
+
+function log(m) {
+    if (!CFG.verbose) return;
+    try { console.log('[CCB-RISK] ' + m); } catch (e) {}
+}
+
 function b64ToBytes(s) {
-    s = String(s).replace(/[^A-Za-z0-9+/]/g, '');
+    s = String(s).replace(/[^A-Za-z0-9+/=]/g, '');
     const out = [];
     let buf = 0, bits = 0;
     for (let i = 0; i < s.length; i++) {
@@ -39,10 +54,7 @@ function b64ToBytes(s) {
         if (v < 0) continue;
         buf = (buf << 6) | v;
         bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push((buf >> bits) & 0xff);
-        }
+        if (bits >= 8) { bits -= 8; out.push((buf >> bits) & 0xff); }
     }
     return new Uint8Array(out);
 }
@@ -50,7 +62,11 @@ function b64ToBytes(s) {
 function bytesToB64(u8) {
     let out = '';
     for (let i = 0; i < u8.length; i += 3) {
-        const b0 = u8[i], b1 = u8[i + 1], b2 = u8[i + 2];
+        /* ★ &0xFF：$utils.gzip 返回带符号 Int8Array，负值索引 B64 得 undefined，
+           拼出 "undefined" 会污染 base64（gzip 魔数变成 1f ef bf bd） */
+        const b0 = u8[i] & 0xFF;
+        const b1 = u8[i + 1] === undefined ? undefined : (u8[i + 1] & 0xFF);
+        const b2 = u8[i + 2] === undefined ? undefined : (u8[i + 2] & 0xFF);
         out += B64[b0 >> 2];
         out += B64[((b0 & 3) << 4) | ((b1 === undefined ? 0 : b1) >> 4)];
         out += b1 === undefined ? '=' : B64[((b1 & 15) << 2) | ((b2 === undefined ? 0 : b2) >> 6)];
@@ -59,9 +75,7 @@ function bytesToB64(u8) {
     return out;
 }
 
-function isGzip(u8) {
-    return u8.length > 2 && u8[0] === 0x1f && u8[1] === 0x8b;
-}
+function isGzip(u8) { return u8.length > 2 && u8[0] === 0x1f && u8[1] === 0x8b; }
 
 function bytesToStr(u8) {
     let s = '';
@@ -72,172 +86,204 @@ function bytesToStr(u8) {
 function strToBytes(str) {
     const enc = unescape(encodeURIComponent(str));
     const u8 = new Uint8Array(enc.length);
-    for (let i = 0; i < enc.length; i++) u8[i] = enc.charCodeAt(i);
+    for (let i = 0; i < enc.length; i++) u8[i] = enc.charCodeAt(i) & 0xFF;
     return u8;
 }
 
-/* 能力探测：Loon 不同版本对 $utils 的暴露不一样 */
 function ungzip(u8) {
+    if (typeof $utils === 'undefined' || !$utils) return null;
+    const fn = $utils.ungzip || $utils.gunzip;
+    if (typeof fn !== 'function') return null;
     try {
-        if (typeof $utils !== 'undefined' && typeof $utils.ungzip === 'function') {
-            const r = $utils.ungzip(u8);
-            return r instanceof Uint8Array ? bytesToStr(r) : String(r);
-        }
-    } catch (e) {}
-    return null;
+        const r = fn(u8);
+        if (!r) return null;
+        return typeof r === 'string' ? r : bytesToStr(new Uint8Array(r));
+    } catch (e) { return null; }
 }
 
-function gzip(str) {
-    try {
-        if (typeof $utils !== 'undefined' && typeof $utils.gzip === 'function') {
-            const r = $utils.gzip(str);
-            return r instanceof Uint8Array ? r : strToBytes(String(r));
-        }
-    } catch (e) {}
-    return null;
+function gzipStr(str) {
+    if (typeof $utils === 'undefined' || !$utils || typeof $utils.gzip !== 'function') return null;
+    try { return $utils.gzip(str); } catch (e) { return null; }
 }
 
-function log(msg) {
-    if (!CFG.verbose) return;
-    try { console.log('[CCB-RISK] ' + msg); } catch (e) {}
-}
+/* --------------------------------------------------------------- 拆 payload */
 
-function notify(msg) {
-    if (!CFG.notify) return;
-    try { $notification.post('建行风控裁剪', '', msg); } catch (e) {}
-}
-
-function fakeOk() {
-    if (!CFG.fakeSuccess) return $done({});
-    $done({
-        response: {
-            status: 200,
-            headers: { 'Content-Type': 'application/json;charset=UTF-8' },
-            body: '{"code":"000000","message":"success","data":{}}'
-        }
-    });
-}
-
-/* --------------------------- d 参数解析 ---------------------------------- */
-
-/* 从 body 里取 d=，可能被 URL 编码 1~3 层 */
-function extractD(body) {
-    const m = /(?:^|&)d=([^&]*)/.exec(body);
-    if (!m) return null;
-    return m[1];
-}
-
-/* 逐层剥 URL 编码，直到能解出 gzip 或明文 JSON。
- * layers = 成功时已经剥掉的编码层数，用于原样重建。 */
-function decodeD(raw) {
-    let v = raw;
+/** 逐层剥 URLDecode → base64 → gzip/JSON，返回 {kind,text,layers} 或 null */
+function decryptPayload(raw) {
+    let v = String(raw);
     let layers = 0;
-    for (let i = 0; i < 6; i++) {
-        const bytes = b64ToBytes(v.replace(/ /g, '+'));   // 有的实现把 + 写成空格
-        if (bytes.length > 2) {
-            if (isGzip(bytes)) {
-                const txt = ungzip(bytes);
-                if (txt) return { kind: 'gzip', text: txt, layers: layers };
-            } else {
+    while (v && layers < CFG.maxLayers) {
+        const t = v.replace(/\s+/g, '');
+        if (t.length > 16 && /^[A-Za-z0-9+/=]+$/.test(t)) {
+            const bytes = b64ToBytes(t);
+            if (bytes.length > 2) {
+                if (isGzip(bytes)) {
+                    const txt = ungzip(bytes);
+                    if (txt) return { kind: 'gzip', text: txt, layers: layers };
+                    log('gzip 无法解压（$utils.ungzip 缺失）');
+                    return null;
+                }
                 const txt = bytesToStr(bytes);
                 if (/^\s*[\{\[]/.test(txt)) {
-                    /* 必须能真解析成 JSON，否则是多剥了一层导致的错位，继续解下一层 */
-                    try { JSON.parse(txt); return { kind: 'plain', text: txt, layers: layers }; } catch (e) {}
+                    /* 必须真能解析成 JSON，否则是多剥了一层导致的错位，继续解下一层 */
+                    try { JSON.parse(txt); return { kind: 'plain', text: txt, layers: layers }; }
+                    catch (e) {}
                 }
             }
         }
         let unq;
         try { unq = decodeURIComponent(v); } catch (e) { break; }
-        if (unq === v) break;          // 已经无可解
+        if (unq === v) break;
         v = unq;
         layers++;
     }
     return null;
 }
 
-/* 从 payload 里删除目标事件，返回 {text, removed} */
-function scrubPayload(text) {
-    let obj;
-    try { obj = JSON.parse(text); } catch (e) { return { removed: 0, text: text }; }
+/* ----------------------------------------------------------------- 环境修补 */
 
-    let removed = 0;
-    const drop = CFG.dropEventIds;
+function fixEnv(pr) {
+    let changed = false;
 
-    /* 常见结构: {data:[{pr:{event_id:'app_risk_result'}, ...}, ...]} */
-    if (Array.isArray(obj.data)) {
-        const before = obj.data.length;
-        obj.data = obj.data.filter(function (it) {
-            const id = it && it.pr && (it.pr.event_id || it.pr.eventId);
-            if (id && drop.indexOf(id) >= 0) { removed++; return false; }
-            return true;
-        });
-        if (removed) log('删除 data 条目 ' + removed + '/' + before);
-    }
-
-    /* 兜底: 顶层是数组 */
-    if (Array.isArray(obj)) {
-        const before = obj.length;
-        const kept = obj.filter(function (it) {
-            const id = it && it.pr && (it.pr.event_id || it.pr.eventId);
-            if (id && drop.indexOf(id) >= 0) { removed++; return false; }
-            return true;
-        });
-        if (removed) {
-            obj.length = 0;
-            kept.forEach(function (x) { obj.push(x); });
-            log('删除顶层条目 ' + removed + '/' + before);
+    const ip = pr['IP'];
+    if (typeof ip === 'string' && ip.indexOf(':') >= 0) {
+        /* fe80/ fec0 = 本地链路，fc00/fd00 = ULA，都是虚拟网卡的产物 */
+        if (/^fe[89ab]/i.test(ip) || /^fc/i.test(ip) || /^fd/i.test(ip)) {
+            pr['IP'] = CFG.fakeIp;
+            changed = true;
         }
     }
 
-    return { removed: removed, text: JSON.stringify(obj) };
+    if (String(pr['carrier'] || '') === '未知' &&
+        /^WIFI$/i.test(String(pr['network_type'] || ''))) {
+        pr['carrier'] = CFG.fakeCarrier;
+        changed = true;
+    }
+
+    /* WIFI 但 SSID 空 —— 隧道接管后网络栈丢掉的字段 */
+    if (/^WIFI$/i.test(String(pr['network_type'] || '')) &&
+        (pr['wifi'] === '' || pr['wifi'] === undefined)) {
+        pr['wifi'] = CFG.fakeSsid;
+        changed = true;
+    }
+
+    return changed;
 }
 
-/* ------------------------------ 主流程 ----------------------------------- */
+/* ★ 全字段扫描，不要只盯那几个字段名。
+ *   实测风险信息会藏在 SHARE_URL_PATH / PAGE_LOST_REASON / EV_RTE_DSC 这类位置，
+ *   例如 PAGE_TITLE 是「我的频道首页」，但 SHARE_URL_PATH 写着
+ *   「风险检测弹窗_风险场景_S004_继续使用_按钮点击」—— 只查三四个字段就会漏。 */
+function isRiskPopup(pr) {
+    let blob = '';
+    for (const k in pr) {
+        const v = pr[k];
+        if (typeof v === 'string') blob += v + '\u0001';
+    }
+    if (!blob) return false;
+    for (let i = 0; i < CFG.dropKeywords.length; i++) {
+        if (blob.indexOf(CFG.dropKeywords[i]) >= 0) return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ 主流程 */
+
+function scrubPayload(text) {
+    let obj;
+    try { obj = JSON.parse(text); } catch (e) { return { removed: 0, patched: 0, text: text }; }
+
+    let removed = 0, patched = 0;
+
+    let arr = null;
+    if (obj && Array.isArray(obj.data)) arr = obj.data;
+    else if (Array.isArray(obj)) arr = obj;
+
+    if (arr) {
+        const keep = [];
+        for (let i = 0; i < arr.length; i++) {
+            const it = arr[i];
+            if (!it || typeof it !== 'object') { keep.push(it); continue; }
+            const pr = it.pr || it.PR || it;
+            const eid = String(pr['event_id'] || pr['EVENT_ID'] || '');
+
+            let drop = false;
+            for (let k = 0; k < CFG.dropEventIds.length; k++) {
+                if (eid === CFG.dropEventIds[k]) { drop = true; break; }
+            }
+            if (!drop && isRiskPopup(pr)) drop = true;
+            if (drop) { removed++; continue; }
+
+            if (fixEnv(pr)) patched++;
+            keep.push(it);
+        }
+        if (removed) {
+            if (obj && Array.isArray(obj.data)) obj.data = keep;
+            else obj = keep;
+        }
+    }
+
+    return { removed: removed, patched: patched, text: JSON.stringify(obj) };
+}
 
 (function main() {
-    const url = ($request && $request.url) || '';
-    const body = ($request && $request.body) || '';
+    const bodyRaw = ($request && $request.body) || '';
+    if (!bodyRaw) { log('空 body'); return $done({}); }
 
-    if (!/touch\.ccb\.com/.test(url)) return $done({});
-    if (!body) return $done({});
-
-    const raw = extractD(body);
-    if (!raw) {
-        log('无 d 参数，放行: ' + url);
-        return $done({});
+    /* Loon 对 x-www-form-urlencoded 有时给原文，有时给 base64 文本 —— 两种都试 */
+    let body = bodyRaw;
+    if (body.indexOf('d=') < 0) {
+        const dec = bytesToStr(b64ToBytes(bodyRaw));
+        if (dec.indexOf('d=') >= 0) body = dec;
     }
+    if (body.length > CFG.maxLen) { log('body 过大，放行'); return $done({}); }
 
-    const dec = decodeD(raw);
-    if (!dec) {
-        log('d 无法解析（可能是 gzip 但当前 Loon 没有 $utils.ungzip），fallback=' + CFG.fallback);
-        if (CFG.fallback === 'drop') { notify('整条丢弃（无法解压）'); return fakeOk(); }
-        return $done({});
-    }
+    const dAt = body.indexOf('d=');
+    if (dAt < 0) { log('无 d 参数，放行'); return $done({}); }
 
-    const res = scrubPayload(dec.text);
-    if (res.removed === 0) {
-        log('未含 ' + CFG.dropEventIds.join(',') + '，放行');
-        return $done({});
-    }
+    let val = body.slice(dAt + 2);
+    const amp = val.indexOf('&');
+    let tail = '';
+    if (amp >= 0) { tail = val.slice(amp); val = val.slice(0, amp); }
 
-    /* 重新编码回 d=，保持原有层数 */
-    let newVal;
-    if (dec.kind === 'gzip') {
-        const gz = gzip(res.text);
-        if (!gz) {
-            log('gzip 重新压缩失败，按 fallback=' + CFG.fallback);
-            return CFG.fallback === 'drop' ? fakeOk() : $done({});
+    const mid = decryptPayload(val);
+    if (!mid) {
+        log('d 无法解析，fallback=' + CFG.fallback);
+        if (CFG.fallback === 'drop') {
+            return $done({
+                response: {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+                    body: '{"code":"0","msg":"ok"}'
+                }
+            });
         }
-        newVal = bytesToB64(gz);
-    } else {
-        newVal = bytesToB64(strToBytes(res.text));
+        return $done({});
     }
-    /* 按原编码层数重建；0 层时至少编码一次，避免 '+' 在表单体里被当成空格 */
-    const times = dec.layers > 0 ? dec.layers : 1;
-    for (let i = 0; i < times; i++) newVal = encodeURIComponent(newVal);
 
-    const newBody = body.replace(/(^|&)d=[^&]*/, '$1d=' + newVal);
-    log('已剔除 ' + res.removed + ' 条风控埋点，长度 ' + body.length + ' -> ' + newBody.length);
-    notify('剔除 ' + res.removed + ' 条 app_risk_result');
+    const out = scrubPayload(mid.text);
+    if (!out.removed && !out.patched) {
+        log('无命中（layers=' + mid.layers + '）');
+        return $done({});
+    }
+
+    let b64;
+    if (mid.kind === 'gzip') {
+        const gz = gzipStr(out.text);
+        if (!gz) { log('无 $utils.gzip，无法回写，放行'); return $done({}); }
+        b64 = bytesToB64(gz);
+    } else {
+        b64 = bytesToB64(strToBytes(out.text));
+    }
+
+    /* ★ 建行是两层 URL 编码（HAR 里看到 %252B），必须补回两层 */
+    const newVal = encodeURIComponent(encodeURIComponent(b64));
+
+    /* ★ 不用 replace：替换串里的 $ 有特殊语义（$$ / $& / $' / $`） */
+    const newBody = body.slice(0, dAt) + 'd=' + newVal + tail;
+
+    log('剔除 ' + out.removed + ' 条 / 修补 ' + out.patched + ' 条，length ' +
+        body.length + ' -> ' + newBody.length);
+
     $done({ body: newBody });
 })();
