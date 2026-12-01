@@ -30,18 +30,41 @@ serve.sh                    手机本机起 HTTP 服务，供 Loon 拉插件
 verify/decode_risk.py       抓包解码，验证是否还漏报
 ```
 
-## 安装（手机本机，无需电脑）
+## 安装
+
+### 方式一：在线安装（推荐）
+
+Loon → 配置 → 插件 → 右上角 `+` → 填：
+
+```
+https://gh-proxy.com/https://raw.githubusercontent.com/kwypn/ccb-risk-shield/main/loon/CCBRiskShield.plugin
+```
+
+备用加速前缀（把上面地址的 `https://gh-proxy.com/` 换成它）：
+
+```
+https://ghfast.top/https://raw.githubusercontent.com/kwypn/ccb-risk-shield/main/loon/CCBRiskShield.plugin
+```
+
+> `raw.githubusercontent.com` 和 `gist.githubusercontent.com` 在国内容易被墙，直接用会拉不到脚本。
+> 上面的镜像前缀能正常返回（实测 200）。
+
+装完在插件详情页确认 `ccb_po_scrub.js` 有大小（约 8.6 KB）。显示 0 或报错，说明相对路径没解析到，改用方式二。
+
+### 方式二：本机 HTTP 服务
 
 ```bash
 cd /var/minis/workspace/ccb-risk-bypass && sh serve.sh
-# 输出形如: http://127.0.0.1:8712/CCBRiskShield.plugin
+# 输出形如: http://192.168.x.x:8712/CCBRiskShield.plugin
 ```
 
-1. Loon → 配置 → 插件 → 右上角 `+` → URL 填上面那个地址 → 安装
-2. 同一页面确认三个脚本都已下载（`ccb_po_scrub.js` 必须显示大小，显示 0 或报错说明相对路径没解析到）
-3. Loon → 设置 → MITM → 打开「MITM 协议」→ 生成/安装证书 → 去 iOS 设置里「关于本机 → 证书信任设置」把 Loon 的根证书打开
-4. 确认 MITM 主机名列表里有 `touch.ccb.com`（插件用 `%APPEND%` 自动追加）
-5. Loon → 全局路由 → 确保「绕过本地网络」开着（否则 127.0.0.1 会被代理）
+Loon 里填这个局域网地址安装即可。
+
+### 之后
+
+1. Loon → 设置 → MITM → 打开「MITM 协议」→ 生成/安装证书 → 去 iOS 设置里「关于本机 → 证书信任设置」把 Loon 的根证书打开
+2. 确认 MITM 主机名列表里有 `touch.ccb.com`（插件用 `%APPEND%` 自动追加）
+3. Loon → 全局路由 → 确保「绕过本地网络」开着
 
 > Loon 里 `script-path` 用相对路径时，会从插件所在的同一 base URL 拉脚本，所以三个文件必须放在同一目录。
 
