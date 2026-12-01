@@ -1,0 +1,46 @@
+#!name=建行生活 风控上报屏蔽
+#!desc=切断 everisk 风控自检结果的两条上报通道：dvfp.ftss.ccb.com 威胁等级直连阻断 + touch.ccb.com/po 埋点里的 app_risk_result 条目裁剪。不越狱、不建额外隧道，纯 Loon 层处理。
+#!author=minis
+#!system=ios
+#!loon_version=3.0.0
+#!icon=https://raw.githubusercontent.com/geekdada/surge-list/master/icons/ccb.png
+
+# ============================================================================
+# 逻辑说明
+# ----------------------------------------------------------------------------
+# 建行生活命中 004「环境异常」的唯一服务端数据源是 everisk SDK 的本地自检结果，
+# 它有两条出口：
+#   ①  dvfp.ftss.ccb.com        —— 独立的风控指纹/威胁等级上报（PushAppThreatLevelInfo_N_sm4）
+#   ②  touch.ccb.com/po         —— 埋点批量上报里的 event_id=app_risk_result 条目
+#                                  （含 root / vpnProxy / httpProxy / frida / riskFrame 明细）
+#
+# 本模块：① 直接 REJECT 整域；② 解出 d= 的 gzip+base64，删掉 app_risk_result 再发。
+# 服务端拿不到这两条，就无法据此判定环境异常。
+#
+# ★ 注意：Loon 自身是 NE 隧道模式，本机 utun 一定存在，SDK 的 vpnProxy 可能仍算 1。
+#        本方案不纠正「本地判定」，只保证「判定结果传不出去」——这是唯一不越狱的杠杆。
+# ============================================================================
+
+[Rule]
+# ① 风控指纹 / 威胁等级上报，整域阻断
+DOMAIN-SUFFIX,ftss.ccb.com,REJECT
+DOMAIN-SUFFIX,dvfp.ccb.com,REJECT
+
+# 若 touch.ccb.com 存在证书 pinning（Loon 日志报 TLS 错误、脚本日志一条不出），
+# 改用下面这条把整个埋点域掐掉——代价是所有埋点全丢，但风控值一定传不出去：
+# DOMAIN,touch.ccb.com,REJECT
+
+# 若抓包发现还有其它风控上报域，按同样格式补在这里（用 decode_risk.py 找）
+# DOMAIN-SUFFIX,xxxx.ccb.com,REJECT
+
+[Script]
+# ② 埋点里剔除 app_risk_result 条目
+http-request ^https://touch\.ccb\.com/po script-path=ccb_po_scrub.js, requires-body=true, timeout=20, tag=建行埋点风控裁剪
+
+# 备选（仅在 ① 的 REJECT 导致 app 提示网络异常时才启用）：
+# 注释掉上面 [Rule] 里的两条 REJECT，改用 MITM 伪造 200 让 SDK 认为上报成功
+# http-request ^https://dvfp\.ftss\.ccb\.com/ script-path=ccb_ftss_fake.js, requires-body=true, timeout=10, tag=建行dvfp伪成功
+# http-request ^https://ftss\.ccb\.com/ script-path=ccb_ftss_fake.js, requires-body=true, timeout=10, tag=建行ftss伪成功
+
+[MITM]
+hostname = %APPEND% touch.ccb.com, dvfp.ftss.ccb.com, ftss.ccb.com
